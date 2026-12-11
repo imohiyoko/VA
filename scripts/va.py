@@ -934,6 +934,7 @@ CONTROL_WORD = re.compile(r"^\s*\}?\s*(if|for|while|switch|catch|return|else|new
 
 
 def symbol_at_def(line: str) -> str | None:
+    line = line[:400].rstrip()   # long or space-padded lines would make the patterns backtrack
     if CONTROL_WORD.match(line):
         return None
     for pat in DEF_PATTERNS:
@@ -1039,9 +1040,12 @@ def same_fact(old: dict, new: dict) -> int:
     d = abs(int(old["location"].get("line") or 0) - int(new["location"].get("line") or 0))
     same_cat = old["category"] == new["category"]
     sim = similar_titles(old.get("title", ""), new.get("title", ""))
-    if d <= 3:
-        return 4 if same_cat else 3        # same spot: a category flip is the usual cause
-    if same_cat and old.get("symbol") and old.get("symbol") == new.get("symbol"):
+    same_sym = bool(old.get("symbol")) and old.get("symbol") == new.get("symbol")
+    if d <= 3 and same_cat:
+        return 4
+    if not same_cat and (d <= 1 or (d <= 3 and same_sym)):
+        return 3        # same spot, other category: a category flip is the usual cause
+    if same_cat and same_sym:
         return 2 if sim >= 0.15 or d <= 30 else 0
     if same_cat and d <= 15 and sim >= 0.25:
         return 1
@@ -1054,6 +1058,8 @@ def continuity_selftest() -> list[str]:
          "location": {"path": "a.go", "line": 89}}
     cases = [("category flip, same line", {**o, "category": "privilege-escalation", "title": "x"}, True),
              ("next line, other title", {**o, "location": {"path": "a.go", "line": 91}, "title": "short forms pass the filter"}, True),
+             ("next line, other category", {**o, "category": "sqli", "location": {"path": "a.go", "line": 90}}, True),
+             ("two lines away, other category", {**o, "category": "sqli", "location": {"path": "a.go", "line": 91}}, False),
              ("other file", {**o, "location": {"path": "b.go", "line": 89}}, False),
              ("far, unrelated", {**o, "location": {"path": "a.go", "line": 300}, "title": "sql built by concat"}, False),
              ("same function, same category", {**o, "symbol": "filterOpts", "location": {"path": "a.go", "line": 110}}, False)]
@@ -1561,7 +1567,8 @@ def render_report(run: Run, findings: list, prev: dict, resolved: list) -> str:
     out += ["", "## Not covered", ""]
     inv = m["inventory"]
     low = sum(1 for r in load_index(run.target_dir).values() if int(r.get("risk") or 0) == 0
-              and not ENTRY_HINT.search(r["path"]) and r.get("kind") not in {"entry", "ci", "iac"})
+              and not ENTRY_HINT.search(r["path"]) and r.get("kind") not in {"entry", "ci", "iac"}
+              and r.get("lang") != "agent-instructions")
     out.append(f"- Indexed as no security relevance (risk 0, not reviewed by design): {low} files")
     out.append(f"- Skipped files: {json.dumps(inv['skipped'])}")
     nr = run.queue.get("not_reviewed", [])
