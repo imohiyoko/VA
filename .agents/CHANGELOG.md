@@ -8,6 +8,27 @@
 
 上流 PR では必ずこのファイルに1行追記し、`VERSION` を上げる。
 
+## 0.5.0 — 2026-12-11
+
+- ファイルをまたぐ文脈を triage に渡す。報告行を含む関数（直前の定義）を決め、その関数を名前で呼んでいる箇所を、
+  同じファイル・同じディレクトリを優先して最大 6 か所（前後数行と、呼び出し側の関数名）、テストは行だけ最大 3 か所示す。
+  判定が見えていない層（呼び出し元・ミドルウェア・認証の前処理）に依存するなら needs_info にし、読むべき関数・パッケージを
+  rationale に書かせる（`prompts/tasks/triage-candidate.md` の 6）。名前の検索なので同名の別関数も混ざる、とプロンプトに明示する
+- 新規・継続・解消の判定を直す（fingerprint の算出方法は変えない）。
+  - 前回の LLM 由来の指摘が今回の fingerprint に無いとき、同じファイルで同じカテゴリ ±3 行（カテゴリ違いは ±1 行か同じ関数で ±3 行）、
+    同じ関数で同じカテゴリ、または近くて同じカテゴリでタイトルが似ている今回の指摘があれば、同じ事実として結び付ける（`previous_fingerprint`、
+    `first_seen` を引き継ぐ。New ではなく Continuing に出る）
+  - ファイルが変わっていないのに再レビューで出なかっただけの指摘は解消にせず、`not_reproduced` として継続に残す。
+    解消になるのは、ファイルが変わった・消えた、ツール由来、crosscheck の条件を満たしたときだけ
+  - candidates / findings に報告行を含む関数名 `symbol` を入れる
+- エージェントへの指示ファイル（`AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`.claude/` `.agents/` `.cursor/` などの下の Markdown、
+  `SKILL.md`、`.github/copilot-instructions.md`、`.cursorrules` 等）を lang `agent-instructions` で索引する。risk は 2 以上、
+  `llm` タグを足して `llm-app` チェックリスト（指示ファイル向けの 3 項目を追加）でレビューする。他の Markdown は従来どおり対象外
+- osv-scanner が依存の宣言ファイルを見つけられないときは `failed` ではなく `no-manifests` と記録する。本当の失敗は標準エラーの先頭を残す
+- Malicious-intent check で、確認したファイルが 0 件のときは「兆候なし」ではなく「確認していないので根拠にならない」と書く
+- `validate` に、結び付けの判定と関数定義の検出の自己テストを追加
+- 検出結果が変わるので MINOR（次の run はフルスキャン）。
+
 ## 0.4.0 — 2026-11-07
 
 - 「権限昇格」の観点を追加（`methodology/09-privilege-escalation.md`）。限られた管理権限（ロールの管理など）を持つ主体が、

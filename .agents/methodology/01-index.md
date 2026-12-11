@@ -18,6 +18,14 @@
   要約タスクのプロンプトを大きく変えた場合は MINOR を上げる（フルスキャンが走り、変更ファイル以外は再利用される点に注意。
   全件作り直したいときは `index/files.jsonl` を削除する）
 
+## 索引する範囲
+
+拡張子・ファイル名から言語が分かるファイルだけを索引する（`LANG_BY_EXT` / `LANG_BY_NAME`）。Markdown などの文書は原則として対象外
+（要約しても診断の役に立たず、予算を食う）。例外は**エージェントへの指示ファイル**（`AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、
+`.claude/` `.agents/` `.cursor/` `.codex/` などの下の Markdown、`SKILL.md`、`.github/copilot-instructions.md`、`.cursorrules` 等）。
+これはエージェントにとっては実行される手順なので、lang `agent-instructions` で索引し、risk 2 以上・`llm` タグで `llm-app` の観点のレビューに回す。
+対象外になったファイルの数は report の Not covered に `unknown_type` として出る。
+
 ## なぜ DB でもコード内コメントでもないか
 
 - **SQLite 等の DB**: バイナリなので git で差分・マージができず、履歴も追いにくい。必要なら CI 上で JSONL から都度生成する派生物にする

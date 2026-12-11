@@ -96,6 +96,12 @@ LANG_BY_EXT = {
 LANG_BY_NAME = {"Dockerfile": "dockerfile", "Makefile": "make", "Jenkinsfile": "groovy", "Procfile": "procfile",
                 # dependency manifests without a known extension: indexed so the malicious-code checklist sees them
                 "go.mod": "gomod", "requirements.txt": "pip-requirements", "Gemfile": "ruby", ".npmrc": "npmrc"}
+# Instruction files that coding agents load and follow (AGENTS.md, CLAUDE.md, skills, agent definitions, rules).
+# Other Markdown stays out of the index: it is prose, and summarizing it would eat the budget. These files are not prose
+# to an agent: they decide what it runs, what it trusts and which tools it may use.
+AGENT_DOC = re.compile(r"(^|/)(AGENTS|CLAUDE|GEMINI)(\.local)?\.md$|(^|/)\.github/(copilot-instructions\.md|prompts/[^/]+\.md|"
+                       r"instructions/[^/]+\.md)$|(^|/)\.(cursorrules|windsurfrules|clinerules)$|"
+                       r"(^|/)\.(claude|agents|cursor|codex|gemini|windsurf|clinerules)/.*\.(md|mdc)$|(^|/)SKILL\.md$", re.I)
 # Path hints used as a floor for risk, so a poisoned or wrong summary cannot hide an entry point.
 ENTRY_HINT = re.compile(r"(route|controller|handler|api|view|endpoint|middleware|auth|login|session|webhook|upload|admin)", re.I)
 # Files that run automatically on install / build / test / commit, or declare dependencies: the usual place for
@@ -211,6 +217,8 @@ def model_notes(model: str, stage: str, root: Path | None) -> str:
 
 def lang_of(path: str) -> str | None:
     name = os.path.basename(path)
+    if AGENT_DOC.search(path):
+        return "agent-instructions"
     if name in LANG_BY_NAME or name.startswith("Dockerfile"):
         return LANG_BY_NAME.get(name, "dockerfile")
     if name.startswith(".env"):
@@ -373,13 +381,17 @@ def run_tools(src: Path, raw: Path, cfg: dict) -> tuple[dict, list[dict]]:
         out.unlink(missing_ok=True)   # a stale file from an earlier run must not read as this run's result
         # --no-ignore: the clone usually sits in a directory the operator repository ignores (work/),
         # and without it osv-scanner skips every lockfile and finds no package sources.
+        no_sources = False
         for args in (["scan", "source", "-r", "--no-ignore"], ["-r", "--no-ignore"]):
             r = subprocess.run(["osv-scanner", *args, "--format", "json", str(src)], capture_output=True, text=True)
             if r.stdout.strip().startswith("{"):
                 out.write_text(r.stdout)
                 break
+            no_sources = no_sources or "no package sources found" in (r.stderr + r.stdout).lower()
         data = rjson(out, None)
-        status["osv-scanner"] = "ok" if data is not None else "failed"
+        status["osv-scanner"] = ("ok" if data is not None else
+                                 "no-manifests (no dependency manifest or lockfile found; nothing to check)" if no_sources
+                                 else f"failed: {r.stderr.strip()[:200]}")
         for res in (data or {}).get("results", []):
             path = os.path.relpath(res.get("source", {}).get("path", ""), src)
             for pkg in res.get("packages", []):
@@ -521,7 +533,7 @@ def advance(run: Run) -> None:
                 risk = max(risk, 2)
             if r.get("injection_suspect") or r.get("malice_suspect"):
                 risk = 3
-            if r.get("kind") in {"entry", "ci", "iac"}:
+            if r.get("kind") in {"entry", "ci", "iac"} or r.get("lang") == "agent-instructions":
                 risk = max(risk, 2)
             return risk
 
@@ -554,6 +566,8 @@ def advance(run: Run) -> None:
                 tags.add("http-input")
             if PRIV_HINT.search(path):
                 tags.add("auth")
+            if rec.get("lang") == "agent-instructions":
+                tags.add("llm")
             chosen = [c["id"] for c in checklists
                       if ("always" in c.get("tags", []) or tags & set(c.get("tags", [])))
                       and ("any" in c.get("langs", ["any"]) or rec["lang"] in c.get("langs", []))]
@@ -586,6 +600,10 @@ def advance(run: Run) -> None:
                 continue
             seen.add(fp)
             c["fingerprint"] = fp
+            if c.get("line"):
+                enc = enclosing_symbol(source_texts(run).get(c["path"], []), int(c["line"]))
+                if enc:
+                    c["symbol"] = enc[0]
             if fp in suppressed:
                 c["suppressed"] = suppressed[fp]
             cands.append(c)
@@ -882,6 +900,184 @@ def line_at(p: Path, n: int) -> str:
         return ""
 
 
+# ----------------------------------------------------------------------------- symbols and callers
+#
+# Triage sees ~100 lines around the reported line. When the verdict depends on a check made by the caller (an auth layer
+# that runs before, a wrapper that validates the argument), that check is in another file and the small model can only
+# guess. The script finds the function that holds the reported line and the places that call it by name, and shows them.
+# Name search is not a call graph: same-named functions elsewhere also match, and the prompt says so.
+
+DEF_PATTERNS = [
+    re.compile(r"^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*[\[(]"),                                       # go
+    re.compile(r"^\s*(?:async\s+)?def\s+(?:self\.)?([A-Za-z_]\w*[?!]?)"),                                    # python, ruby
+    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*[(<]"),  # js, ts, php
+    re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?"
+               r"(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|[A-Za-z_$][\w$]*\s*=>)"),                           # js arrow
+    re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_]\w*)"),             # rust
+    re.compile(r"^\s*(?:(?:public|private|protected|internal|static|final|abstract|override|virtual|async|synchronized|"
+               r"readonly|get|set)\s+)*(?:[\w<>\[\],.?]+\s+)?([A-Za-z_$][\w$]*)\s*\([^;]*\)\s*(?::\s*[^{;=]+)?"
+               r"(?:throws\s+[\w., ]+)?\s*\{\s*$"),                                                           # java, c#, ts methods
+]
+NOT_SYMBOL = {"if", "for", "while", "switch", "catch", "return", "else", "new", "function", "do", "try", "with", "elif",
+              "match", "case", "when", "using", "lock", "foreach", "sizeof", "typeof", "await", "yield", "select", "go",
+              "defer", "constructor"}
+# Names too common to search for: they match everywhere and tell triage nothing.
+GENERIC_SYMBOL = {"main", "init", "run", "new", "get", "set", "handle", "handler", "string", "error", "close", "open",
+                  "read", "write", "start", "stop", "update", "create", "delete", "list", "load", "save", "parse", "call",
+                  "apply", "test", "setup", "teardown", "render", "index", "show", "execute", "exec", "do", "process"}
+CALLER_SITES = 6        # call sites shown with surrounding lines
+CALLER_TESTS = 3        # test lines that mention the function (names only)
+
+
+CONTROL_WORD = re.compile(r"^\s*\}?\s*(if|for|while|switch|catch|return|else|new|do|try|with|elif|match|case|when|using|"
+                          r"lock|foreach|await|yield|select|go|defer|throw|unless|until)\b")
+
+
+def symbol_at_def(line: str) -> str | None:
+    line = line[:400].rstrip()   # long or space-padded lines would make the patterns backtrack
+    if CONTROL_WORD.match(line):
+        return None
+    for pat in DEF_PATTERNS:
+        m = pat.match(line)
+        if m and m.group(1) not in NOT_SYMBOL:
+            return m.group(1)
+    return None
+
+
+def enclosing_symbol(lines: list[str], ln: int, reach: int = 400) -> tuple[str, int] | None:
+    """The nearest function definition at or above line `ln` (1-based): (name, line). Heuristic, not a parser."""
+    for i in range(min(ln, len(lines)), max(0, ln - reach), -1):
+        name = symbol_at_def(lines[i - 1])
+        if name:
+            return name, i
+    return None
+
+
+def source_texts(run: Run) -> dict[str, list[str]]:
+    """Lines of every indexed file of this run, read once per process."""
+    if getattr(run, "_texts", None) is None:
+        out = {}
+        for p in run.queue.get("files", {}):
+            try:
+                out[p] = (run.src / p).read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+        run._texts = out
+    return run._texts
+
+
+def find_callers(texts: dict[str, list[str]], name: str, def_path: str, def_line: int) -> tuple[list[str], int]:
+    """Call sites of `name` by name search: (rendered lines, total hits). Tests are listed by line only, after the others."""
+    if len(name) < 3 or name.lower() in GENERIC_SYMBOL:
+        return [], 0
+    pat = re.compile(r"(?<![\w$])" + re.escape(name) + r"\s*\(")
+    sites, tests = [], []
+    for p in sorted(texts):
+        lines = texts[p]
+        for i, l in enumerate(lines, 1):
+            if (p == def_path and i == def_line) or not pat.search(l) or symbol_at_def(l) == name:
+                continue
+            (tests if TEST_PATH.search(p) else sites).append((p, i))
+    # Callers near the definition first: the guard that matters is usually in the same package.
+    d = os.path.dirname(def_path)
+    sites.sort(key=lambda x: (x[0] != def_path, os.path.dirname(x[0]) != d, x[0], x[1]))
+    out = []
+    for p, i in sites[:CALLER_SITES]:
+        lines = texts[p]
+        enc = enclosing_symbol(lines, i)
+        s, e = max(1, i - 3), min(len(lines), i + 1)
+        out.append(f"--- {p}:{i}" + (f" (in `{enc[0]}`)" if enc else ""))
+        out += [f"{j:>5} | {lines[j - 1][:200]}" for j in range(s, e + 1)]
+    if len(sites) > CALLER_SITES:
+        out.append(f"... {len(sites) - CALLER_SITES} more call sites not shown")
+    for p, i in tests[:CALLER_TESTS]:
+        out.append(f"--- test {p}:{i}: {texts[p][i - 1].strip()[:160]}")
+    return out, len(sites) + len(tests)
+
+
+def callers_context(run: Run, path: str, line: int) -> str:
+    texts = source_texts(run)
+    lines = texts.get(path)
+    if not lines or line <= 0:
+        return "(not available)"
+    enc = enclosing_symbol(lines, line)
+    if not enc:
+        return "(no function definition found above the reported line)"
+    name, at = enc
+    shown, total = find_callers(texts, name, path, at)
+    head = f"The reported line is inside `{name}` (defined at {path}:{at}). "
+    if len(name) < 3 or name.lower() in GENERIC_SYMBOL:
+        return head + "The name is too common to search for callers."
+    if not shown:
+        return head + "No call sites found by name in the indexed files (it may be called through an interface, a route table or reflection)."
+    return head + f"Call sites found by name ({total}; same-named functions elsewhere also match):\n" + "\n".join(shown)
+
+
+# ----------------------------------------------------------------------------- continuity of findings
+#
+# The fingerprint holds the category and the text of the reported line. A small model that re-reviews unchanged code
+# often points at the next line or picks a neighbouring category, so the same fact gets a new fingerprint: it shows up as
+# "new" and the old one as "resolved". And a re-review that simply does not report it again is not evidence of a fix.
+# The report therefore (1) links a vanished finding to a new one at the same place, and (2) only resolves an LLM finding
+# when its file changed or was deleted.
+
+def title_tokens(s: str) -> set[str]:
+    s = s.lower()
+    toks = {w for w in re.findall(r"[a-z0-9_]{3,}", s)}
+    cjk = re.sub(r"[^぀-ヿ一-鿿]", "", s)
+    return toks | {cjk[i:i + 2] for i in range(len(cjk) - 1)}
+
+
+def similar_titles(a: str, b: str) -> float:
+    ta, tb = title_tokens(a), title_tokens(b)
+    return len(ta & tb) / len(ta | tb) if ta and tb else 0.0
+
+
+def same_fact(old: dict, new: dict) -> int:
+    """How strongly a finding from this run looks like the same fact as an earlier one (0 = not the same)."""
+    if old["location"]["path"] != new["location"]["path"]:
+        return 0
+    d = abs(int(old["location"].get("line") or 0) - int(new["location"].get("line") or 0))
+    same_cat = old["category"] == new["category"]
+    sim = similar_titles(old.get("title", ""), new.get("title", ""))
+    same_sym = bool(old.get("symbol")) and old.get("symbol") == new.get("symbol")
+    if d <= 3 and same_cat:
+        return 4
+    if not same_cat and (d <= 1 or (d <= 3 and same_sym)):
+        return 3        # same spot, other category: a category flip is the usual cause
+    if same_cat and same_sym:
+        return 2 if sim >= 0.15 or d <= 30 else 0
+    if same_cat and d <= 15 and sim >= 0.25:
+        return 1
+    return 0
+
+
+def continuity_selftest() -> list[str]:
+    errs = []
+    o = {"category": "command-injection", "title": "option filter compares exact names only",
+         "location": {"path": "a.go", "line": 89}}
+    cases = [("category flip, same line", {**o, "category": "privilege-escalation", "title": "x"}, True),
+             ("next line, other title", {**o, "location": {"path": "a.go", "line": 91}, "title": "short forms pass the filter"}, True),
+             ("next line, other category", {**o, "category": "sqli", "location": {"path": "a.go", "line": 90}}, True),
+             ("two lines away, other category", {**o, "category": "sqli", "location": {"path": "a.go", "line": 91}}, False),
+             ("other file", {**o, "location": {"path": "b.go", "line": 89}}, False),
+             ("far, unrelated", {**o, "location": {"path": "a.go", "line": 300}, "title": "sql built by concat"}, False),
+             ("same function, same category", {**o, "symbol": "filterOpts", "location": {"path": "a.go", "line": 110}}, False)]
+    for name, n, want in cases:
+        got = same_fact(o, n) > 0
+        if got != want:
+            errs.append(f"continuity selftest ({name}): got {got}, expected {want}")
+    if same_fact({**o, "symbol": "f"}, {**o, "symbol": "f", "location": {"path": "a.go", "line": 110}}) == 0:
+        errs.append("continuity selftest (same symbol): expected a match")
+    defs = {"func (s *S) Check(ctx context.Context) error {": "Check", "def authorize(user):": "authorize",
+            "export async function load(req) {": "load", "const verify = async (t) => {": "verify",
+            "  public boolean canGrant(User u, Role r) {": "canGrant", "} else if (x) {": None, "  return foo(x);": None}
+    for line, want in defs.items():
+        if symbol_at_def(line) != want:
+            errs.append(f"symbol selftest: {line!r} -> {symbol_at_def(line)!r}, expected {want!r}")
+    return errs
+
+
 def merged_index(run: Run) -> dict[str, dict]:
     """Previous index for unchanged files + this run's summaries (cached once summarize is complete)."""
     if getattr(run, "_mi", None) is not None:
@@ -967,7 +1163,8 @@ def build_prompt(run: Run, stage: str, task: dict) -> str:
     if c.get("usages"):   # crosscheck: where the list is used, often in another file
         content += "\n```\n\n## Where the list's name is used (other lines and files)\n```\n" + "\n".join(c["usages"])
     return fill(tpl, CANDIDATE=json.dumps(shown, ensure_ascii=False, indent=1), PATH=c["path"],
-                SUMMARY=rec.get("purpose", "(none)"), CONTENT=content, MODEL_NOTES=notes)
+                SUMMARY=rec.get("purpose", "(none)"), CONTENT=content, MODEL_NOTES=notes,
+                CALLERS=callers_context(run, c["path"], int(c.get("line") or 0)))
 
 
 def validate(stage: str, obj: dict, task: dict, run: Run) -> dict:
@@ -1166,11 +1363,19 @@ def cmd_report(a) -> None:
             "first_seen": prev.get(c["fingerprint"], {}).get("first_seen", run.path.name),
             "triage_model": (tri.get("_meta") or {}).get("model"),
         }
+        if c.get("symbol"):
+            f["symbol"] = c["symbol"]
         findings.append(f)
     # carry over open findings in files that were not re-reviewed this run (diff mode)
     cur = {f["fingerprint"] for f in findings}
     deleted = set(run.queue.get("deleted", []))
+    changed = set(run.queue.get("changed", []))
     resolved = []
+    def fresh(f):   # a carried finding was not relinked in this run
+        return {k: v for k, v in f.items() if k != "previous_fingerprint"}
+
+    relink_pool = [f for f in findings if f["fingerprint"] not in prev and f["status"] != "false_positive"
+                   and f.get("source") == "llm"]
     for fp, f in prev.items():
         if fp in cur or f["status"] == "false_positive" or fp in state.get("suppressed", {}):
             continue
@@ -1180,12 +1385,26 @@ def cmd_report(a) -> None:
             if path in deleted or path in xc_done:
                 resolved.append(f)
             else:
-                findings.append({**f, "carried_over": True})
+                findings.append({**fresh(f), "carried_over": True})
             continue
-        if path in deleted or path in reviewed or f.get("source") in {"semgrep", "gitleaks", "osv-scanner"}:
+        if path in deleted or f.get("source") in {"semgrep", "gitleaks", "osv-scanner"}:
             resolved.append(f)
-        else:
-            findings.append({**f, "carried_over": True})
+            continue
+        if path in reviewed:
+            # The same fact under a new fingerprint (the model moved a line or switched category): continuing, not new.
+            best = max(relink_pool, key=lambda n: same_fact(f, n), default=None)
+            if best is not None and same_fact(f, best) > 0:
+                relink_pool.remove(best)
+                best["first_seen"] = f.get("first_seen", best["first_seen"])
+                best["previous_fingerprint"] = fp
+                continue
+            if path in changed:
+                resolved.append(f)     # the code changed and the re-review no longer reports it
+                continue
+            # Unchanged file, not reported again: a small model's re-review is not evidence of a fix.
+            findings.append({**fresh(f), "carried_over": True, "not_reproduced": True})
+            continue
+        findings.append({**fresh(f), "carried_over": True})
     findings.sort(key=lambda f: (f["status"] == "false_positive", SEV_ORDER.get(f["severity"], 9), f["location"]["path"]))
     wjson(run.path / "findings.json", findings)
 
@@ -1259,6 +1478,8 @@ def render_malice(run: Run, live: list, hdr: str, row) -> list[str]:
            "- osv-scanner (known malicious packages): " + run.meta.get("tools", {}).get("osv-scanner", "not run"), ""]
     if mal:
         out += ["**Signs found. Check these by hand before trusting this repository.**", "", hdr] + [row(f) for f in mal]
+    elif not reviewed:
+        out.append("**No file was checked this run, so this is not evidence that the code is clean.**")
     else:
         out.append("No signs of malicious intent were found in the files checked.")
     if sus:
@@ -1295,8 +1516,8 @@ def render_privilege(run: Run, live: list, hdr: str, row) -> list[str]:
 def render_report(run: Run, findings: list, prev: dict, resolved: list) -> str:
     m = run.meta
     live = [f for f in findings if f["status"] != "false_positive"]
-    new = [f for f in live if f["fingerprint"] not in prev]
-    cont = [f for f in live if f["fingerprint"] in prev]
+    new = [f for f in live if f["fingerprint"] not in prev and not f.get("previous_fingerprint")]
+    cont = [f for f in live if f["fingerprint"] in prev or f.get("previous_fingerprint")]
     fps = [f for f in findings if f["status"] == "false_positive"]
 
     def counts(fs):
@@ -1304,7 +1525,10 @@ def render_report(run: Run, findings: list, prev: dict, resolved: list) -> str:
 
     def row(f):
         loc = f"{f['location']['path']}:{f['location']['line']}"
-        co = " (not re-checked)" if f.get("carried_over") else ""
+        co = (" (not reported again; file unchanged)" if f.get("not_reproduced")
+              else " (not re-checked)" if f.get("carried_over") else "")
+        if f.get("previous_fingerprint"):
+            co += f" (was `{f['previous_fingerprint']}`)"
         return f"| {f['severity']} | {f['status']} | {f['category']} | `{loc}` | {f['title']}{co} | `{f['fingerprint']}` |"
 
     hdr = "| severity | status | category | location | title | id |\n|---|---|---|---|---|---|"
@@ -1312,7 +1536,10 @@ def render_report(run: Run, findings: list, prev: dict, resolved: list) -> str:
            f"- commit `{m['commit'][:12]}` / mode **{m['mode']}** / VA {m['va_version']} / model `{m['model']}`"
            + (f" (escalation `{m['escalate_model']}`)" if m.get("escalate_model") else ""),
            f"- LLM tasks {m['usage']['tasks']} run, {m['usage'].get('reused', 0)} reused, {m['usage']['failed']} failed / cost ≈ ${m['usage']['cost_usd']}", "",
-           "## Summary", "", f"- New: {counts(new)}", f"- Continuing: {counts(cont)}", f"- Resolved: {len(resolved)}",
+           "## Summary", "", f"- New: {counts(new)}", f"- Continuing: {counts(cont)}", f"- Resolved: {len(resolved)}"
+           + (f" / relinked to an earlier finding: {sum(1 for f in live if f.get('previous_fingerprint'))}"
+              f" / not reported again in an unchanged file (kept open): {sum(1 for f in live if f.get('not_reproduced'))}"
+              if any(f.get("previous_fingerprint") or f.get("not_reproduced") for f in live) else ""),
            f"- Rejected as false positive: {len(fps)}",
            f"- Signs of malicious intent: {len([f for f in live if f['category'] in MALICE_CATEGORIES])}",
            f"- Privilege escalation: {len([f for f in live if f['category'] in PRIV_CATEGORIES])}", ""]
@@ -1340,7 +1567,8 @@ def render_report(run: Run, findings: list, prev: dict, resolved: list) -> str:
     out += ["", "## Not covered", ""]
     inv = m["inventory"]
     low = sum(1 for r in load_index(run.target_dir).values() if int(r.get("risk") or 0) == 0
-              and not ENTRY_HINT.search(r["path"]) and r.get("kind") not in {"entry", "ci", "iac"})
+              and not ENTRY_HINT.search(r["path"]) and r.get("kind") not in {"entry", "ci", "iac"}
+              and r.get("lang") != "agent-instructions")
     out.append(f"- Indexed as no security relevance (risk 0, not reviewed by design): {low} files")
     out.append(f"- Skipped files: {json.dumps(inv['skipped'])}")
     nr = run.queue.get("not_reviewed", [])
@@ -1415,7 +1643,7 @@ def cmd_validate(a) -> None:
     need = {"summarize-file.md": ["TAGS", "PATH", "CONTENT"],
             "review-file.md": ["PATH", "CHECKLIST", "CATEGORIES", "CONTENT", "MODEL_NOTES"],
             "check-list-gap.md": ["PATH", "ITEMS", "MISSING", "CONTENT", "MODEL_NOTES"],
-            "triage-candidate.md": ["CANDIDATE", "CONTENT", "MODEL_NOTES"]}
+            "triage-candidate.md": ["CANDIDATE", "CONTENT", "CALLERS", "MODEL_NOTES"]}
     for name, keys in need.items():
         txt = (AGENTS / "prompts" / "tasks" / name).read_text(encoding="utf-8")
         for k in keys:
@@ -1424,6 +1652,7 @@ def cmd_validate(a) -> None:
     if not re.fullmatch(r"\d+\.\d+\.\d+", va_version()):
         errs.append(".agents/VERSION is not SemVer")
     errs += crosscheck_selftest()
+    errs += continuity_selftest()
     for e in errs:
         print("ERROR", e)
     print(f"{len(ids)} checklists, {len(cats_all)} categories, {len(errs)} errors")
