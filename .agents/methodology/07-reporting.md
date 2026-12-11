@@ -19,7 +19,8 @@
 
 `fingerprint`, `category`, `title`, `severity`, `status`, `confidence`, `location{path,line}`, `attacker`,
 `evidence`, `rationale`, `fix`, `source`(llm/crosscheck/semgrep/gitleaks/osv-scanner), `fp_reason`, `first_seen`,
-`triage_model`, `carried_over`(diff モードで再確認していない継続分)
+`triage_model`, `carried_over`(diff モードで再確認していない継続分), `symbol`(報告行を含む関数。推定),
+`previous_fingerprint`(前回の別 fingerprint の指摘と同じ事実として結び付けたとき), `not_reproduced`(変更のないファイルで再レビューに出なかった継続分)
 
 ## report.md の構成
 
@@ -35,10 +36,16 @@ Summary → **Malicious-intent check**（悪意の有無。確認したファイ
 
 ## 新規・継続・解消
 
-- 新規: 前回の findings に無い
+- 新規: 前回の findings に無く、前回の指摘とも結び付かない
 - 継続: 前回にもある。diff モードで今回レビューしなかったファイルのものは `carried_over` として引き継ぐ
-- 解消: 前回あって今回無く、かつそのファイルを今回レビューした（またはファイルが消えた、ツール由来の指摘、
-  crosscheck 由来は、そのファイルの一覧を今回すべて判定し終えたときだけ。上限超え・失敗があれば引き継ぐ）
+- 結び付け: LLM は同じ事実でも行を 1〜2 行ずらしたり、隣のカテゴリを選んだりする。fingerprint は該当行とカテゴリから作るので、
+  そのままでは「解消 1 件・新規 1 件」に見える。前回の指摘が今回無いとき、同じファイルで行が ±3 以内（カテゴリは問わない）、
+  同じ関数で同じカテゴリ、または ±15 行以内で同じカテゴリかつタイトルが似ている今回の指摘があれば、同じ事実として継続に入れる
+  （`previous_fingerprint` に前の ID、`first_seen` は前のものを引き継ぐ）。表には `(was <前の ID>)` と出る
+- 解消: 前回あって今回無く、結び付く指摘も無く、かつ次のどれか。ファイルが変わった（または消えた）うえで今回レビューした、
+  ツール由来の指摘、crosscheck 由来でそのファイルの一覧を今回すべて判定し終えた（上限超え・失敗があれば引き継ぐ）
+- 変更の無いファイルを再レビューして出なかっただけの LLM の指摘は、直った証拠にならないので解消にしない。
+  `not_reproduced` を付けて継続に残す。直したのにコードを変えずに済んだ場合や受け入れたリスクは、人が `suppressed` で閉じる
 
 ## 人による判定（state.json）
 
