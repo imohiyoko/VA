@@ -1,0 +1,15 @@
+# workflow で使う action の更新 PR を月 1 回出す。運用リポジトリ用の雛形も対象にする。
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /templates/operator/.github/workflows
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+    # 出たばかりの版は取り込まない（乗っ取られた版が見つかって消されるまでの時間を置く）
+    cooldown:
+      default-days: 7
