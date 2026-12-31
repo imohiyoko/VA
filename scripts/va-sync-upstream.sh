@@ -10,6 +10,7 @@ git remote get-url upstream >/dev/null || { echo "no 'upstream' remote; run boot
 git fetch upstream "$BRANCH"
 if git merge-base --is-ancestor "upstream/$BRANCH" HEAD; then echo "already up to date"; exit 0; fi
 
+before="$(git rev-parse HEAD)"
 old="$(cat .agents/VERSION 2>/dev/null || echo none)"
 if [ "${1:-}" != "--no-branch" ]; then git switch -c "va-sync/$(date +%Y%m%d-%H%M%S)"; fi
 
@@ -37,4 +38,7 @@ bash scripts/va-operator-gitignore.sh .gitignore
 git add .gitignore
 git diff --cached --quiet || git commit -qm "Keep operator data tracked (.gitignore)"
 new="$(cat .agents/VERSION)"
-echo "VA $old -> $new"
+echo "== VA $old -> $new"
+# 動いている .github/workflows/ は自動では変えない。取り残しがあれば知らせる
+echo
+python3 scripts/va-workflow-drift.py --since "$before" || echo "workflow の確認に失敗しました。手で雛形と見比べてください。"

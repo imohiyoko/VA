@@ -33,7 +33,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ steps.sync.outputs.branch }}
         run: |
-          git push -q origin "$BRANCH"
-          { echo "上流 VA の更新を取り込みます。"; echo; tail -n 1 "$RUNNER_TEMP/out.txt"; echo;
+          if ! git push -q origin "$BRANCH"; then
+            # github.token では .github/workflows/ を変える push が拒否される（VA 側の workflow が変わったとき）
+            echo "::error::取り込みを push できませんでした。.github/workflows/ の変更を含む同期は、この workflow の権限ではできません。手元で scripts/va-sync-upstream.sh を実行して PR を出してください。"
+            exit 1
+          fi
+          { echo "上流 VA の更新を取り込みます。"; echo; sed -n '/^== VA /,$p' "$RUNNER_TEMP/out.txt" | sed '1s/^== //'; echo;
             echo "変更内容は .agents/CHANGELOG.md を参照。MINOR 以上が上がった場合、次回の診断はフルスキャンになります。"; } > "$RUNNER_TEMP/body.md"
-          gh pr create --title "Sync VA upstream" --body-file "$RUNNER_TEMP/body.md"
+          gh pr create --base "${{ github.event.repository.default_branch }}" --head "$BRANCH" --title "Sync VA upstream" --body-file "$RUNNER_TEMP/body.md"

@@ -52,6 +52,10 @@ Actions の API キーを使わず、Claude Code などのスケジュール実�
 2. **retrospective が作った上流候補**（`operator/upstream-candidates/*.md`, `status: draft`）を読み、
    出してよければ `status: ready` にしてマージ → VA に PR が出る
 3. **VA で PR をマージ** → 次の同期 PR で各運用リポジトリに入る
+   - 実際に動く `.github/workflows/` は、同期では変わらない（更新されるのは雛形まで）。雛形の更新に追いついていないものは、
+     同期 PR の本文に出るので、手で合わせる。いつでも `python3 scripts/va-workflow-drift.py` で調べられる
+   - VA の `.github/workflows/` が変わった回は、`va-sync-upstream` の push が GitHub に拒否されて失敗する
+     （Actions のトークンでは workflow を変えられない）。手元かエージェントで `scripts/va-sync-upstream.sh` を実行し、PR を出す
 
 ## 5. ローカル・対話で使う
 
