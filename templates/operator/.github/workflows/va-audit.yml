@@ -127,4 +127,4 @@ jobs:
           git commit -qm "VA run: ${TARGET} $(basename "$RUN")"
           git push -q origin "$branch"
           head -c 60000 "$RUN/report.md" > "$RUNNER_TEMP/body.md"
-          gh pr create --title "VA: ${TARGET} $(basename "$RUN")" --body-file "$RUNNER_TEMP/body.md"
+          gh pr create --head "$branch" --title "VA: ${TARGET} $(basename "$RUN")" --body-file "$RUNNER_TEMP/body.md"
