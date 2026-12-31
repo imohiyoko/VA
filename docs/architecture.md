@@ -73,4 +73,4 @@ DB は使わない。git が履歴とレビュー（PR）を提供し、CI か�
 | 細工された要約で重要ファイルを隠す | 要約は優先度付けにのみ使用。パス名ヒューリスティック・kind で強制レビュー |
 | 対象コードの実行 | 実行しない（静的解析ツールのみ）。CI では対象を `persist-credentials: false` で checkout、retrospective 前に削除 |
 | public への情報漏洩 | `.gitignore`、提案ブランチの push はスクリプトのみ（sanitize 必須）、非公開 denylist、`va-guard` CI |
-| トークンの露出 | 上流トークンは LLM ステップに渡さない。対象トークンは read-only の fine-grained PAT |
+| トークンの露出 | 上流トークンは LLM ステップに渡さない。上流への提案では、書き込めるトークンを持つ job をエージェントの job と分ける。対象トークンは read-only の fine-grained PAT |

@@ -12,17 +12,23 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: va-propose-upstream
   cancel-in-progress: false
 
+# エージェントが動く job には、書き込めるトークンを渡さない。
+# push は別の job（新しい runner）で、エージェントの成果物だけを受け取って行う。
 jobs:
-  propose:
+  prepare:
     runs-on: ubuntu-latest
+    outputs:
+      count: ${{ steps.ready.outputs.count }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - id: ready
         run: |
           n=$(grep -l '^status: ready' operator/upstream-candidates/*.md 2>/dev/null | wc -l || true)
@@ -34,17 +40,15 @@ jobs:
       - name: Clone upstream
         if: steps.ready.outputs.count != '0'
         env:
-          GH_TOKEN: ${{ secrets.VA_UPSTREAM_TOKEN }}
           UPSTREAM_REPO: ${{ vars.VA_UPSTREAM_REPO || 'imohiyoko/VA' }}
+          # 読むためのトークン。上流は public なので、この job の read 権限で足りる
+          GH_TOKEN: ${{ github.token }}
         run: |
           gh repo clone "$UPSTREAM_REPO" work/upstream -- -q   # トークンは remote URL に残らない
           git -C work/upstream config user.name "va-bot"
           git -C work/upstream config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           mkdir -p work/proposals
-      - name: Keep sanitize denylist outside the agent workspace
-        if: steps.ready.outputs.count != '0'
-        run: cp operator/sanitize-denylist.txt "$RUNNER_TEMP/sanitize-denylist.txt"
-      - name: Prepare proposals (no push rights in this step)
+      - name: Prepare proposals (no push rights in this job)
         if: steps.ready.outputs.count != '0'
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -55,27 +59,55 @@ jobs:
             --allowedTools "Read,Grep,Glob,Write,Edit,Bash(git -C work/upstream:*),Bash(python3 work/upstream/scripts/va.py validate:*),Bash(bash scripts/va-sanitize-check.sh:*)" \
             --disallowedTools "Bash(git push:*),Bash(gh:*),Bash(curl:*)" \
             "Read .agents/prompts/upstream-proposer.md and follow it. Candidates: operator/upstream-candidates/*.md with status: ready. Upstream clone: work/upstream. PR descriptions: work/proposals/."
-      - name: Sanitize, push and open PRs
+      - name: Collect proposals
         if: steps.ready.outputs.count != '0'
+        run: |
+          mkdir -p work/out/proposals work/out/candidates
+          cp work/proposals/*.md work/out/proposals/ 2>/dev/null || true
+          cp operator/upstream-candidates/*.md work/out/candidates/
+          if git -C work/upstream for-each-ref refs/heads/proposal/ | grep -q .; then
+            git -C work/upstream bundle create -q "$PWD/work/out/proposals.bundle" --branches='proposal/*'
+          fi
+      - uses: actions/upload-artifact@v4
+        if: steps.ready.outputs.count != '0'
+        with:
+          name: proposals
+          path: work/out
+          retention-days: 1
+
+  publish:
+    needs: prepare
+    if: needs.prepare.outputs.count != '0'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # 候補の状態を記録するため
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: proposals
+          path: work/out
+      - name: Sanitize, push and open PRs
         env:
           GH_TOKEN: ${{ secrets.VA_UPSTREAM_TOKEN }}
           UPSTREAM_REPO: ${{ vars.VA_UPSTREAM_REPO || 'imohiyoko/VA' }}
-          # 前のステップのエージェントが ~/.gitconfig を書き換えていても使わない
+          # 運用リポジトリ用の設定と混ざらないようにする
           GIT_CONFIG_GLOBAL: ${{ runner.temp }}/va-push.gitconfig
         run: |
-          # エージェントが書き換えたかもしれないスクリプトを戻す
-          git checkout HEAD -- scripts
-          # トークンを持った git は、エージェントが触った work/upstream（設定・フック）では動かさない。
-          # 新しく clone し、提案ブランチのコミットだけを取り込む。
+          # 検査のスクリプトと denylist は、エージェントが触っていない、この job の checkout のものを使う
           : > "$GIT_CONFIG_GLOBAL"
-          rm -rf work/upstream-push
           gh repo clone "$UPSTREAM_REPO" work/upstream-push -- -q
-          git -C work/upstream-push fetch -q ../upstream 'refs/heads/proposal/*:refs/heads/proposal/*'
+          [ ! -f work/out/proposals.bundle ] || \
+            git -C work/upstream-push fetch -q "$PWD/work/out/proposals.bundle" 'refs/heads/proposal/*:refs/heads/proposal/*'
           gh auth setup-git
-          bash scripts/va-propose-push.sh work/upstream-push work/proposals "$RUNNER_TEMP/sanitize-denylist.txt"
+          bash scripts/va-propose-push.sh work/upstream-push work/out/proposals operator/sanitize-denylist.txt
       - name: Record candidate status
-        if: steps.ready.outputs.count != '0'
         run: |
+          # もとからある候補だけを書き換える
+          for f in operator/upstream-candidates/*.md; do
+            new="work/out/candidates/$(basename "$f")"
+            [ ! -f "$new" ] || cp "$new" "$f"
+          done
           git config user.name "va-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add operator/upstream-candidates
