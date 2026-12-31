@@ -9,6 +9,7 @@
 # 書き換えた clone で、トークンを持った git を動かさないため）。ここでもフックは無効にして動かす。
 set -euo pipefail
 up="$1"; props="$2"; deny="$3"
+props="$(cd "$props" && pwd)"   # 下で $up に cd してから読むので、絶対パスにする
 here="$(cd "$(dirname "$0")" && pwd)"
 base="origin/$(git -C "$up" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##' || echo main)"
 status=0
