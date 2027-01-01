@@ -341,6 +341,11 @@ def run_tools(src: Path, raw: Path, cfg: dict) -> tuple[dict, list[dict]]:
             for f in data.get("results", []):
                 rule = f.get("check_id", "")
                 sev = {"ERROR": "high", "WARNING": "medium", "INFO": "low"}.get(f.get("extra", {}).get("severity"), "medium")
+                if map_rule_category(rule) == "ci-unpinned-action":
+                    used = line_at(Path(f["path"]), f.get("start", {}).get("line", 0))
+                    sev = "info" if re.search(r"uses:\s*[\"']?(actions|github)/", used) else "low"
+                elif rule.endswith("missing-integrity"):
+                    sev = "low"
                 cands.append({
                     "source": "semgrep", "category": map_rule_category(rule),
                     "title": rule.split(".")[-1][:80], "path": os.path.relpath(f["path"], src),
@@ -413,6 +418,8 @@ def run_tools(src: Path, raw: Path, cfg: dict) -> tuple[dict, list[dict]]:
 
 def map_rule_category(rule: str) -> str:
     r = rule.lower()
+    if "mutable-action-tag" in r:   # same category as the checklist, so both reports of one line share a fingerprint
+        return "ci-unpinned-action"
     for key, cat in [("sql", "sqli"), ("xss", "xss"), ("ssti", "ssti"), ("template", "ssti"), ("command", "command-injection"),
                      ("exec", "command-injection"), ("ssrf", "ssrf"), ("path", "path-traversal"), ("travers", "path-traversal"),
                      ("deserial", "insecure-deserialization"), ("pickle", "insecure-deserialization"), ("xxe", "xxe"),
@@ -574,11 +581,12 @@ def advance(run: Run) -> None:
         state = rjson(run.target_dir / "state.json", {"suppressed": {}})
         suppressed = state.get("suppressed", {})
         cands, seen = [], set()
-        allc = list(run.queue.get("tool_candidates", []))
+        allc = []
         for t in tasks["review"]:
             for c in (run.result(t["id"]) or {}).get("candidates", []):
                 allc.append({**c, "path": t["path"], "source": "llm"})
-        allc += crosscheck_merged(run, tasks["crosscheck"])
+        # Tools come after the review: when both report one line, the first wins and the review says more.
+        allc += run.queue.get("tool_candidates", []) + crosscheck_merged(run, tasks["crosscheck"])
         for c in allc:
             line_text = line_at(run.src / c["path"], c.get("line", 0)) or c.get("title", "")
             fp = fingerprint(c["category"], c["path"], line_text + ("|" + c["fp_extra"] if c.get("fp_extra") else ""))

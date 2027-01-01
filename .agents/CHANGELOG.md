@@ -8,6 +8,15 @@
 
 上流 PR では必ずこのファイルに1行追記し、`VERSION` を上げる。
 
+## 0.5.0 — 2027-01-01
+
+- アクションをタグで参照しているという同じ 1 行が、semgrep（`ci-injection`）と LLM（`ci-unpinned-action`）で別々の指摘に
+  なっていたのを、`ci-unpinned-action` の 1 件にまとめる。同じ行を両方が出したときは、説明の詳しい LLM の方を残す。
+- 固定していないだけの部品（アクション、CDN のスクリプト、依存）の重さを low、`actions/*` と `github/*` は info にそろえる。
+  鍵や書き込み権限を渡しているときだけ 1 段上げる。
+- 更新後の最初の run では、semgrep の古い `ci-injection` の指摘が「解消」、同じ行の `ci-unpinned-action` が「新規」と出る。
+  古い方の fingerprint を `suppressed` に入れていた場合は、入れ直す。
+
 ## 0.4.2 — 2026-12-31
 
 - 上流の同期で、動いている workflow（`.github/workflows/`）が雛形の更新に追いついていないことを知らせる
